@@ -1,33 +1,37 @@
-From 1848cebd8d5abeb8287445335ebe2d39360c8b70 Mon Sep 17 00:00:00 2001
 From: 5656565566 <contact@home56.top>
 Date: Fri, 16 Oct 2026 12:55:12 +0800
-Subject: [PATCH 2/3] media: venus: defer teardown when the HFI core is
- unresponsive
+Subject: [PATCH 2/3] media: venus: stop firmware DMA before tearing down
+ failed sessions
 
-venus_helper_vb2_stop_streaming() ignores the result of hfi_session_stop()
-and keeps issuing teardown commands (unload resources, unregister buffers,
-unset internal buffers, session deinit, abort) at an unresponsive core,
-each of them stalling for a full second. intbufs_unset_buffers() frees the
-internal DMA buffers even when the firmware never acknowledged the unset,
-so the system error recovery that follows reinitializes the core while the
-firmware may still hold references to freed memory, leading to SMMU
-translation faults and hard resets of the SoC.
+A failed HFI stop does not guarantee that firmware stopped accessing
+session buffers. Deferring internal-buffer cleanup until close is
+insufficient: close can run before recovery, and a timeout first reached
+inside queue release also misses the cleanup performed at the start of
+close.
 
-Stop the teardown on the first failure, mark the instance unresponsive and
-keep the internal buffers mapped; cleanup is left to the system error
-recovery path. A pure dma_free, without any HFI command, reclaims the
-buffers at instance close, so nothing leaks. intbufs_unset_buffers() skips
-the HFI unset for such an instance.
+Request the existing core recovery on teardown failure and wait for a
+per-instance completion signalled only after venus_shutdown() succeeds.
+Keep internal DMA mappings and queued video buffers until that point.
+Check shutdown errors before reporting the firmware stopped, and make
+concurrent recovery notifications share one IRQ disable and work item.
+
+Mark the sessions affected by a core reset unusable, so their old HFI
+IDs cannot be submitted to newly booted firmware. Reclaim internal
+buffers before returning video buffers, including STREAMOFF during
+direct close. Decoder queue cancellation shares the same firmware
+shutdown barrier.
 
 Signed-off-by: 5656565566 <contact@home56.top>
 ---
- drivers/media/platform/qcom/venus/core.c    | 10 ++++
- drivers/media/platform/qcom/venus/core.h    |  6 +++
- drivers/media/platform/qcom/venus/helpers.c | 57 ++++++++++++++-------
- 3 files changed, 54 insertions(+), 19 deletions(-)
+ drivers/media/platform/qcom/venus/core.c    | 60 +++++++++++++++++++++++++----
+ drivers/media/platform/qcom/venus/core.h    |  5 +++
+ drivers/media/platform/qcom/venus/helpers.c | 44 +++++++++++++--------
+ drivers/media/platform/qcom/venus/hfi.c     | 48 +++++++++++++++--------
+ drivers/media/platform/qcom/venus/vdec.c    |  4 ++
+ 5 files changed, 122 insertions(+), 39 deletions(-)
 
 diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
-index dc69e77..03b5ee3 100644
+index 0befa9a42e8a0deccebda2c4cf87e831e140d39e..0b491298f63aed479ac914665dbde520dfdffab4 100644
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c
 @@ -26,6 +26,7 @@
@@ -38,44 +42,132 @@ index dc69e77..03b5ee3 100644
  #include "hfi_venus_io.h"
  
  static void venus_coredump(struct venus_core *core)
-@@ -629,6 +630,15 @@ err_cpucfg_path:
+@@ -55,10 +56,27 @@ static void venus_coredump(struct venus_core *core)
+ 	dev_coredumpv(dev, data, mem_size, GFP_KERNEL);
+ }
+ 
+-static void venus_event_notify(struct venus_core *core, u32 event)
++static void venus_recovery_start(struct venus_core *core)
+ {
+ 	struct venus_inst *inst;
+ 
++	lockdep_assert_held(&core->lock);
++
++	if (test_and_set_bit(0, &core->sys_error))
++		return;
++
++	set_bit(0, &core->dump_core);
++	list_for_each_entry(inst, &core->instances, list) {
++		WRITE_ONCE(inst->session_unresponsive, true);
++		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
++	}
++
++	disable_irq_nosync(core->irq);
++	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
++}
++
++static void venus_event_notify(struct venus_core *core, u32 event)
++{
+ 	switch (event) {
+ 	case EVT_SYS_WATCHDOG_TIMEOUT:
+ 	case EVT_SYS_ERROR:
+@@ -68,15 +86,23 @@ static void venus_event_notify(struct venus_core *core, u32 event)
+ 	}
+ 
+ 	mutex_lock(&core->lock);
+-	set_bit(0, &core->sys_error);
+-	set_bit(0, &core->dump_core);
+-	list_for_each_entry(inst, &core->instances, list)
+-		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
++	venus_recovery_start(core);
++	mutex_unlock(&core->lock);
++}
++
++void venus_inst_recover(struct venus_inst *inst)
++{
++	struct venus_core *core = inst->core;
++
++	mutex_lock(&core->lock);
++	if (!inst->session_unresponsive)
++		venus_recovery_start(core);
+ 	mutex_unlock(&core->lock);
+ 
+-	disable_irq_nosync(core->irq);
+-	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
++	/* An HFI timeout does not prove that the firmware stopped DMA. */
++	wait_for_completion(&inst->fw_stopped);
+ }
++EXPORT_SYMBOL_GPL(venus_inst_recover);
+ 
+ static const struct hfi_core_ops venus_core_ops = {
+ 	.event_notify = venus_event_notify,
+@@ -88,6 +114,7 @@ static void venus_sys_error_handler(struct work_struct *work)
+ {
+ 	struct venus_core *core =
+ 			container_of(work, struct venus_core, work.work);
++	struct venus_inst *inst;
+ 	int ret, i, max_attempts = RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS;
+ 	const char *err_msg = "";
+ 	bool failed = false;
+@@ -110,7 +137,19 @@ static void venus_sys_error_handler(struct work_struct *work)
+ 
+ 	mutex_lock(&core->lock);
+ 
+-	venus_shutdown(core);
++	ret = venus_shutdown(core);
++	if (ret) {
++		mutex_unlock(&core->lock);
++		pm_runtime_put_sync(core->dev);
++		dev_warn_ratelimited(core->dev,
++				     "firmware shutdown failed (%d), retaining DMA buffers\n",
++				     ret);
++		schedule_delayed_work(&core->work, msecs_to_jiffies(10));
++		return;
++	}
++
++	list_for_each_entry(inst, &core->instances, list)
++		complete_all(&inst->fw_stopped);
+ 
+ 	if (test_bit(0, &core->dump_core)) {
+ 		venus_coredump(core);
+@@ -611,6 +650,11 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
  
  void venus_close_common(struct venus_inst *inst, struct file *filp)
  {
-+	/*
-+	 * Reclaim the internal DMA buffers deferred by an unresponsive
-+	 * teardown. The session_unresponsive flag makes
-+	 * intbufs_unset_buffers() a pure dma_free (no HFI command), which
-+	 * is safe now that the core has been recovered.
-+	 */
-+	if (inst->session_unresponsive)
++	if (READ_ONCE(inst->session_unresponsive)) {
++		venus_inst_recover(inst);
 +		venus_helper_intbufs_free(inst);
++	}
 +
  	/*
  	 * Drop the streaming-session runtime PM reference if it was never
  	 * released by a teardown (failed start_streaming). Idempotent with
 diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
-index 7603148..db26ef4 100644
+index 760314882ce4d987bfee38c31a7a72147b623c05..31f1b9722cda9b279dd9aee0f443ebcc29da5681 100644
 --- a/drivers/media/platform/qcom/venus/core.h
 +++ b/drivers/media/platform/qcom/venus/core.h
-@@ -521,6 +521,12 @@ struct venus_inst {
+@@ -521,6 +521,10 @@ struct venus_inst {
  	struct completion done;
  	unsigned int error;
  	bool session_error;
-+	/*
-+	 * HFI core became unresponsive during session teardown: keep the
-+	 * internal DMA buffers mapped (the firmware may still reference
-+	 * them) until instance close, and stop issuing HFI commands.
-+	 */
++	/* Sessions affected by a core reset cannot be reused. */
 +	bool session_unresponsive;
++	/* Completed only after firmware shutdown has stopped DMA. */
++	struct completion fw_stopped;
  	/*
  	 * Runtime PM reference held for the whole streaming session: taken
  	 * in {venc,vdec}_start_streaming, released after the teardown in
+@@ -601,4 +605,5 @@ is_fw_rev_or_older(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
+ }
+ 
+ void venus_close_common(struct venus_inst *inst, struct file *filp);
++void venus_inst_recover(struct venus_inst *inst);
+ #endif
 diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
-index 328cce3..1d1f21c 100644
+index 328cce316279095d2efc460c06755c6d7e86f167..961ea269cff8364e6e883b014dbd939e19a37990 100644
 --- a/drivers/media/platform/qcom/venus/helpers.c
 +++ b/drivers/media/platform/qcom/venus/helpers.c
-@@ -297,13 +297,15 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
+@@ -297,13 +297,18 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
  	int ret = 0;
  
  	list_for_each_entry_safe(buf, n, &inst->internalbufs, list) {
@@ -84,9 +176,7 @@ index 328cce3..1d1f21c 100644
 -		bd.num_buffers = 1;
 -		bd.device_addr = buf->da;
 -		bd.response_required = true;
--
--		ret = hfi_session_unset_buffers(inst, &bd);
-+		if (!inst->session_unresponsive) {
++		if (!READ_ONCE(inst->session_unresponsive)) {
 +			bd.buffer_size = buf->size;
 +			bd.buffer_type = buf->type;
 +			bd.num_buffers = 1;
@@ -96,9 +186,13 @@ index 328cce3..1d1f21c 100644
 +			ret = hfi_session_unset_buffers(inst, &bd);
 +		}
  
+-		ret = hfi_session_unset_buffers(inst, &bd);
++		if (ret || READ_ONCE(inst->session_unresponsive))
++			venus_inst_recover(inst);
+ 
  		list_del_init(&buf->list);
  		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-@@ -1552,18 +1554,35 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
+@@ -1552,16 +1557,23 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
  
  	if (inst->streamon_out & inst->streamon_cap) {
  		ret = hfi_session_stop(inst);
@@ -112,40 +206,200 @@ index 328cce3..1d1f21c 100644
 -
 -		if (ret)
 -			hfi_session_abort(inst);
--
--		venus_helper_free_dpb_bufs(inst);
-+		if (ret) {
-+			/*
-+			 * The HFI core is unresponsive (powered off or stalled).
-+			 * Do not continue issuing teardown commands at it and
-+			 * keep the internal DMA buffers mapped: the firmware
-+			 * may still hold references to them and a subsequent
-+			 * recovery would chase them after being freed.
-+			 * Cleanup is left to the system error recovery path;
-+			 * the buffers are reclaimed (dma_free only) at close.
-+			 */
-+			inst->session_unresponsive = true;
-+			dev_warn_ratelimited(core->dev,
-+					     "session stop failed (%d), deferring teardown to recovery\n",
-+					     ret);
-+		} else {
++		if (!ret)
 +			ret = hfi_session_unload_res(inst);
-+			ret |= venus_helper_unregister_bufs(inst);
-+			ret |= venus_helper_intbufs_free(inst);
-+			ret |= hfi_session_deinit(inst);
++		if (!ret)
++			ret = venus_helper_unregister_bufs(inst);
++		if (!ret)
++			ret = venus_helper_intbufs_free(inst);
++		if (!ret)
++			ret = hfi_session_deinit(inst);
 +
-+			if (inst->session_error || test_bit(0, &core->sys_error))
-+				ret = -EIO;
-+
-+			if (ret)
-+				hfi_session_abort(inst);
-+
-+			venus_helper_free_dpb_bufs(inst);
-+			inst->session_unresponsive = false;
++		if (ret || inst->session_error ||
++		    READ_ONCE(inst->session_unresponsive)) {
++			dev_warn_ratelimited(core->dev,
++					     "session teardown failed (%d), waiting for firmware shutdown\n",
++					     ret);
++			venus_inst_recover(inst);
++			venus_helper_intbufs_free(inst);
 +		}
  
- 		venus_pm_load_scale(inst);
- 		INIT_LIST_HEAD(&inst->registeredbufs);
--- 
-2.47.3
-
+ 		venus_helper_free_dpb_bufs(inst);
+ 
+diff --git a/drivers/media/platform/qcom/venus/hfi.c b/drivers/media/platform/qcom/venus/hfi.c
+index 675e6fd1e9fae40177349c0bc68f38c326b9aa25..2b99a3d263dbd8c22955c23dd5abbf6769c3e884 100644
+--- a/drivers/media/platform/qcom/venus/hfi.c
++++ b/drivers/media/platform/qcom/venus/hfi.c
+@@ -163,11 +163,13 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
+ 
+ 	inst->state = INST_UNINIT;
+ 	init_completion(&inst->done);
++	init_completion(&inst->fw_stopped);
+ 	inst->ops = ops;
+ 
+ 	mutex_lock(&core->lock);
+ 
+-	if (test_bit(0, &inst->core->sys_error)) {
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error)) {
+ 		ret = -EIO;
+ 		goto unlock;
+ 	}
+@@ -200,7 +202,8 @@ int hfi_session_init(struct venus_inst *inst, u32 pixfmt)
+ 	 * session_init() can't pass successfully
+ 	 */
+ 	mutex_lock(&core->lock);
+-	if (!core->ops || test_bit(0, &inst->core->sys_error)) {
++	if (!core->ops || READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error)) {
+ 		mutex_unlock(&core->lock);
+ 		return -EIO;
+ 	}
+@@ -249,8 +252,11 @@ int hfi_session_deinit(struct venus_inst *inst)
+ 	if (inst->state < INST_INIT)
+ 		return -EINVAL;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error)) {
++		venus_inst_recover(inst);
+ 		goto done;
++	}
+ 
+ 	reinit_completion(&inst->done);
+ 
+@@ -274,7 +280,8 @@ int hfi_session_start(struct venus_inst *inst)
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_LOAD_RESOURCES)
+@@ -301,7 +308,8 @@ int hfi_session_stop(struct venus_inst *inst)
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_START)
+@@ -327,7 +335,8 @@ int hfi_session_continue(struct venus_inst *inst)
+ {
+ 	struct venus_core *core = inst->core;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (core->res->hfi_version == HFI_VERSION_1XX)
+@@ -342,7 +351,8 @@ int hfi_session_abort(struct venus_inst *inst)
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	reinit_completion(&inst->done);
+@@ -364,7 +374,8 @@ int hfi_session_load_res(struct venus_inst *inst)
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_INIT)
+@@ -390,7 +401,8 @@ int hfi_session_unload_res(struct venus_inst *inst)
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_STOP)
+@@ -417,7 +429,8 @@ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	reinit_completion(&inst->done);
+@@ -440,7 +453,8 @@ int hfi_session_set_buffers(struct venus_inst *inst, struct hfi_buffer_desc *bd)
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	return ops->session_set_buffers(inst, bd);
+@@ -452,7 +466,8 @@ int hfi_session_unset_buffers(struct venus_inst *inst,
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	reinit_completion(&inst->done);
+@@ -477,7 +492,8 @@ int hfi_session_get_property(struct venus_inst *inst, u32 ptype,
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (inst->state < INST_INIT || inst->state >= INST_STOP)
+@@ -503,7 +519,8 @@ int hfi_session_set_property(struct venus_inst *inst, u32 ptype, void *pdata)
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (inst->state < INST_INIT || inst->state >= INST_STOP)
+@@ -517,7 +534,8 @@ int hfi_session_process_buf(struct venus_inst *inst, struct hfi_frame_data *fd)
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+ 	if (fd->buffer_type == HFI_BUFFER_INPUT)
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index a67d2a59b76e537edf3d87e4958a86484b7dc2bb..ffa9ba2c108aaaeb7621fb86374121779df98d6b 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1295,6 +1295,10 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	else
+ 		ret = vdec_stop_output(inst);
+ 
++	if ((ret && ret != -EINVAL) ||
++	    READ_ONCE(inst->session_unresponsive))
++		venus_inst_recover(inst);
++
+ 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+ 
+ 	inst->session_error = 0;
