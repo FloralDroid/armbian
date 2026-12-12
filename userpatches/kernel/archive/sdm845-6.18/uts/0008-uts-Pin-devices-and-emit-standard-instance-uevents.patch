@@ -1,4 +1,4 @@
-From aae8560a83b82504d2c0d5c3ff08f0405ad6815e Mon Sep 17 00:00:00 2001
+From 92e9885f6b16fe79a5ca7cbbffcea2e9532c9614 Mon Sep 17 00:00:00 2001
 From: 5656565566 <contact@home56.top>
 Date: Sun, 1 Nov 2026 23:34:22 +0800
 Subject: [PATCH] uts: Pin devices and emit standard instance uevents
@@ -11,7 +11,7 @@ Subject: [PATCH] uts: Pin devices and emit standard instance uevents
  4 files changed, 268 insertions(+), 30 deletions(-)
 
 diff --git a/drivers/base/core.c b/drivers/base/core.c
-index 5ba783e50..ed7e7fc9f 100644
+index 338da3cce..d23a836cf 100644
 --- a/drivers/base/core.c
 +++ b/drivers/base/core.c
 @@ -13,6 +13,8 @@
@@ -23,7 +23,7 @@ index 5ba783e50..ed7e7fc9f 100644
  #include <linux/dma-map-ops.h> /* for dma_default_coherent */
  #include <linux/err.h>
  #include <linux/fwnode.h>
-@@ -3056,6 +3058,46 @@ static DEVICE_ATTR_RO(dev);
+@@ -3057,6 +3059,46 @@ static DEVICE_ATTR_RO(dev);
  /* /sys/devices/ */
  struct kset *devices_kset;
  
@@ -70,7 +70,7 @@ index 5ba783e50..ed7e7fc9f 100644
  /**
   * devices_kset_move_before - Move device in the devices_kset's list.
   * @deva: Device to move.
-@@ -3222,6 +3264,9 @@ static void klist_children_put(struct klist_node *n)
+@@ -3223,6 +3265,9 @@ static void klist_children_put(struct klist_node *n)
   */
  void device_initialize(struct device *dev)
  {
@@ -81,10 +81,10 @@ index 5ba783e50..ed7e7fc9f 100644
  	kobject_init(&dev->kobj, &device_ktype);
  	INIT_LIST_HEAD(&dev->dma_pools);
 diff --git a/drivers/base/dd.c b/drivers/base/dd.c
-index d019d0f98..c2727bc2d 100644
+index 2a94aad0f..ff21da4da 100644
 --- a/drivers/base/dd.c
 +++ b/drivers/base/dd.c
-@@ -466,6 +466,9 @@ static void driver_bound(struct device *dev)
+@@ -467,6 +467,9 @@ static void driver_bound(struct device *dev)
  		__func__);
  
  	klist_add_tail(&dev->p->knode_driver, &dev->driver->p->klist_devices);
@@ -94,7 +94,7 @@ index d019d0f98..c2727bc2d 100644
  	device_links_driver_bound(dev);
  
  	device_pm_check_callbacks(dev);
-@@ -1325,6 +1328,9 @@ static void __device_release_driver(struct device *dev, struct device *parent)
+@@ -1341,6 +1344,9 @@ static void __device_release_driver(struct device *dev, struct device *parent)
  
  	drv = dev->driver;
  	if (drv) {
@@ -105,10 +105,10 @@ index d019d0f98..c2727bc2d 100644
  
  		while (device_links_busy(dev)) {
 diff --git a/init/Kconfig b/init/Kconfig
-index 7fd7b8ebf..6fab07e7c 100644
+index 4ef41d411..5d4ff2035 100644
 --- a/init/Kconfig
 +++ b/init/Kconfig
-@@ -1384,6 +1384,16 @@ config UTS_NS_RESOURCES
+@@ -1389,6 +1389,16 @@ config UTS_NS_RESOURCES
  	  Unbound namespaces retain the original kernel behavior.
  
  
@@ -126,7 +126,7 @@ index 7fd7b8ebf..6fab07e7c 100644
  	bool "Android per-UID CPU time accounting"
  	depends on PROC_FS && PID_NS
 diff --git a/lib/kobject_uevent.c b/lib/kobject_uevent.c
-index 36cf9c01d..0ce86edbb 100644
+index 04edd5b43..3602f6d9a 100644
 --- a/lib/kobject_uevent.c
 +++ b/lib/kobject_uevent.c
 @@ -30,6 +30,9 @@
@@ -476,14 +476,14 @@ index 36cf9c01d..0ce86edbb 100644
  }
  #endif
 @@ -736,7 +913,7 @@ static int kobject_uevent_net_broadcast(struct kobject *kobj,
- 			net = kobj->ktype->namespace(kobj);
+ 			ns = kobj->ktype->namespace(kobj);
  
- 	if (!net)
+ 	if (!ns)
 -		ret = uevent_net_broadcast_untagged(env, action_string,
 +		ret = uevent_net_broadcast_untagged(kobj, env, action_string,
  						    devpath);
- 	else
- 		ret = uevent_net_broadcast_tagged(net->uevent_sock->sk, env,
+ 	else {
+ 		const struct net *net = container_of(ns, struct net, ns);
 -- 
 2.47.3
 

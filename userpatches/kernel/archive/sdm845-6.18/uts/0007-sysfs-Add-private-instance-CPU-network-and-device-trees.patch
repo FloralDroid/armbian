@@ -1,4 +1,4 @@
-From 785f28855f2fcbe40d5a96343885621c6b19b5be Mon Sep 17 00:00:00 2001
+From 9a2e435cfa7c4fc632935c67862c9e19fb5d21a0 Mon Sep 17 00:00:00 2001
 From: 5656565566 <contact@home56.top>
 Date: Sun, 1 Nov 2026 23:34:21 +0800
 Subject: [PATCH] sysfs: Add private instance CPU network and device trees
@@ -385,7 +385,7 @@ index 7d26159af..21d59dd5f 100644
  	spinlock_t lock;
  
 diff --git a/fs/fuse/inode.c b/fs/fuse/inode.c
-index a0a64dfff..168e654cd 100644
+index 091a375c3..dcd9c760b 100644
 --- a/fs/fuse/inode.c
 +++ b/fs/fuse/inode.c
 @@ -26,6 +26,8 @@
@@ -442,7 +442,7 @@ index a0a64dfff..168e654cd 100644
  	put_user_ns(fc->user_ns);
  	fc->release(fc);
  }
-@@ -2284,6 +2303,9 @@ static int __init fuse_init(void)
+@@ -2280,6 +2299,9 @@ static int __init fuse_init(void)
  		FUSE_KERNEL_VERSION, FUSE_KERNEL_MINOR_VERSION);
  
  	INIT_LIST_HEAD(&fuse_conn_list);
@@ -452,7 +452,7 @@ index a0a64dfff..168e654cd 100644
  	res = fuse_fs_init();
  	if (res)
  		goto err;
-@@ -2312,6 +2334,7 @@ static int __init fuse_init(void)
+@@ -2308,6 +2330,7 @@ static int __init fuse_init(void)
   err_fs_cleanup:
  	fuse_fs_cleanup();
   err:
@@ -460,7 +460,7 @@ index a0a64dfff..168e654cd 100644
  	return res;
  }
  
-@@ -2323,6 +2346,8 @@ static void __exit fuse_exit(void)
+@@ -2319,6 +2342,8 @@ static void __exit fuse_exit(void)
  	fuse_sysfs_cleanup();
  	fuse_fs_cleanup();
  	fuse_dev_cleanup();
@@ -609,7 +609,7 @@ index 0906b9e52..b2088e29c 100644
  obj-y		:= file.o dir.o symlink.o mount.o group.o
 +obj-$(CONFIG_UTS_NS_VIEWS) += native.o
 diff --git a/fs/sysfs/file.c b/fs/sysfs/file.c
-index b25f6a951..a8a264c4e 100644
+index b20614fe9..0f27658c8 100644
 --- a/fs/sysfs/file.c
 +++ b/fs/sysfs/file.c
 @@ -80,6 +80,50 @@ static int sysfs_kf_seq_show(struct seq_file *sf, void *v)
@@ -664,7 +664,7 @@ index b25f6a951..a8a264c4e 100644
  				 size_t count, loff_t pos)
  {
 diff --git a/fs/sysfs/mount.c b/fs/sysfs/mount.c
-index 98467bb76..91b1dc1cf 100644
+index 4aa18ae29..478dff58c 100644
 --- a/fs/sysfs/mount.c
 +++ b/fs/sysfs/mount.c
 @@ -16,6 +16,8 @@
@@ -709,11 +709,11 @@ index 98467bb76..91b1dc1cf 100644
  }
 @@ -68,6 +82,19 @@ static int sysfs_init_fs_context(struct fs_context *fc)
  
- 	kfc->ns_tag = netns = kobj_ns_grab_current(KOBJ_NS_TYPE_NET);
+ 	kfc->ns_tag = ns = kobj_ns_grab_current(KOBJ_NS_TYPE_NET);
  	kfc->root = sysfs_root;
 +#ifdef CONFIG_UTS_NS_VIEWS
 +	{
-+		struct kernfs_root *root = uts_sysfs_get_root(netns);
++		struct kernfs_root *root = uts_sysfs_get_root(ns ? to_net_ns(ns) : NULL);
 +
 +		if (IS_ERR(root)) {
 +			kobj_ns_drop(KOBJ_NS_TYPE_NET, kfc->ns_tag);
@@ -727,10 +727,10 @@ index 98467bb76..91b1dc1cf 100644
  	kfc->magic = SYSFS_MAGIC;
  	fc->fs_private = kfc;
  	fc->ops = &sysfs_fs_context_ops;
-@@ -82,9 +109,15 @@ static int sysfs_init_fs_context(struct fs_context *fc)
+@@ -84,9 +111,15 @@ static int sysfs_init_fs_context(struct fs_context *fc)
  static void sysfs_kill_sb(struct super_block *sb)
  {
- 	void *ns = (void *)kernfs_super_ns(sb);
+ 	struct ns_common *ns = (struct ns_common *)kernfs_super_ns(sb);
 +#ifdef CONFIG_UTS_NS_VIEWS
 +	struct uts_resource_view *view = uts_sysfs_resources(kernfs_root_from_sb(sb));
 +#endif
@@ -745,7 +745,7 @@ index 98467bb76..91b1dc1cf 100644
  static struct file_system_type sysfs_fs_type = {
 diff --git a/fs/sysfs/native.c b/fs/sysfs/native.c
 new file mode 100644
-index 000000000..c51d11286
+index 000000000..4a5ae698e
 --- /dev/null
 +++ b/fs/sysfs/native.c
 @@ -0,0 +1,1208 @@
@@ -840,12 +840,12 @@ index 000000000..c51d11286
 +	kfree(container_of(kobj, struct uts_sysfs_node, kobj));
 +}
 +
-+static const void *node_namespace(const struct kobject *kobj)
++static const struct ns_common *node_namespace(const struct kobject *kobj)
 +{
 +	struct uts_sysfs_node *node =
 +		container_of(kobj, struct uts_sysfs_node, kobj);
 +
-+	return node->net;
++	return node->net ? &node->net->ns : NULL;
 +}
 +
 +static const struct kobj_ns_type_operations *
@@ -2022,7 +2022,7 @@ index 000000000..8f3118c96
 +		    size_t count);
 +#endif
 diff --git a/fs/sysfs/sysfs.h b/fs/sysfs/sysfs.h
-index 8e012f25e..1638852e6 100644
+index f4583dcaf..b9c7dbfef 100644
 --- a/fs/sysfs/sysfs.h
 +++ b/fs/sysfs/sysfs.h
 @@ -12,6 +12,9 @@
@@ -2036,11 +2036,11 @@ index 8e012f25e..1638852e6 100644
   * mount.c
   */
 diff --git a/include/linux/kernfs.h b/include/linux/kernfs.h
-index b5a5f32fd..b6b448ce2 100644
+index 4f0ab88a1..52c42d48e 100644
 --- a/include/linux/kernfs.h
 +++ b/include/linux/kernfs.h
-@@ -411,6 +411,9 @@ struct kernfs_node *kernfs_walk_and_get_ns(struct kernfs_node *parent,
- 					   const char *path, const void *ns);
+@@ -414,6 +414,9 @@ struct kernfs_node *kernfs_walk_and_get_ns(struct kernfs_node *parent,
+ 					   const struct ns_common *ns);
  void kernfs_get(struct kernfs_node *kn);
  void kernfs_put(struct kernfs_node *kn);
 +/* Pair around direct callbacks; removal waits for these active references. */
@@ -2099,7 +2099,7 @@ index 24f3a32f3..305efff0b 100644
  			 const struct uts_event_device *device,
  			 struct net_device *netdev, const char *action,
 diff --git a/kernel/cgroup/cpuset.c b/kernel/cgroup/cpuset.c
-index 40eefcd38..444c31a9f 100644
+index 4958e48a5..2e875ae5c 100644
 --- a/kernel/cgroup/cpuset.c
 +++ b/kernel/cgroup/cpuset.c
 @@ -22,6 +22,7 @@
@@ -2110,7 +2110,7 @@ index 40eefcd38..444c31a9f 100644
  
  #include <linux/init.h>
  #include <linux/interrupt.h>
-@@ -3444,6 +3445,9 @@ ssize_t cpuset_write_resmask(struct kernfs_open_file *of,
+@@ -3590,6 +3591,9 @@ ssize_t cpuset_write_resmask(struct kernfs_open_file *of,
  	cpuset_full_unlock();
  	if (of_cft(of)->private == FILE_MEMLIST)
  		schedule_flush_migrate_mm();
@@ -2120,7 +2120,7 @@ index 40eefcd38..444c31a9f 100644
  	return retval ?: nbytes;
  }
  
-@@ -4178,6 +4182,7 @@ static void cpuset_handle_hotplug(void)
+@@ -4328,6 +4332,7 @@ static void cpuset_handle_hotplug(void)
  		rebuild_sched_domains_cpuslocked();
  
  	free_tmpmasks(ptmp);

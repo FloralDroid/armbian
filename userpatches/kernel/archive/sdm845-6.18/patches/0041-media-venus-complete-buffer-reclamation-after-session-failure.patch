@@ -1,0 +1,729 @@
+From 148013e08b1270f29a8fc683bd41a346993ae6cb Mon Sep 17 00:00:00 2001
+From: 5656565566 <contact@home56.top>
+Date: Sat, 12 Dec 2026 00:00:42 +0800
+Subject: [PATCH] media: venus: complete buffer reclamation after session
+ failure
+
+Decoder capture cancellation currently returns buffers before the caller
+can wait for firmware shutdown on a failed flush. Scratch reconfiguration
+also ignores buffer-release failures, frees DMA and continues registering
+replacement buffers. Keep the queued buffers and mappings until recovery
+has stopped firmware DMA, and stop reconfiguration with its original error.
+
+Track session termination only from successful END and ABORT replies.
+A generic HFI completion or an uninitialized host state does not prove
+firmware returned ownership. Use acknowledged termination or the existing
+fw_stopped barrier to reclaim EOS and firmware-owned DPB allocations.
+Publish DPB ownership before submission and roll it back on failure.
+Serialize DPB removal against ownership callbacks with the core lock.
+
+Give flush and buffer release their own replies and error status. Consume
+the asynchronous DRC flush before submitting the next flush and check its
+type so an unrelated completion cannot release a DMA mapping.
+
+Decoder STREAMOFF only flushes. Run STOP and release resources before
+END on both close and final buffer cleanup. Disable delayed processing
+before teardown so release-reference IRQs cannot requeue the work.
+
+On close, stop both queues and finish session teardown while the V4L2
+context still exists. Remove the HFI instance and drain IRQ callbacks
+before freeing that context. Preserve the first decoder teardown failure,
+reject buffer submissions after termination, and distinguish broadcast
+core recovery from original firmware errors in diagnostic messages.
+
+Signed-off-by: 5656565566 <contact@home56.top>
+---
+ drivers/media/platform/qcom/venus/core.c     |  24 ++--
+ drivers/media/platform/qcom/venus/core.h     |  12 ++
+ drivers/media/platform/qcom/venus/helpers.c  | 116 +++++++++++++++++--
+ drivers/media/platform/qcom/venus/helpers.h  |   1 +
+ drivers/media/platform/qcom/venus/hfi.c      |  61 +++++++---
+ drivers/media/platform/qcom/venus/hfi_msgs.c |  20 +++-
+ drivers/media/platform/qcom/venus/vdec.c     |  70 +++++------
+ drivers/media/platform/qcom/venus/venc.c     |  14 ++-
+ 8 files changed, 232 insertions(+), 86 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 149d45fc2..084e919ea 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -715,23 +715,27 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
+ 		venus_helper_intbufs_free(inst);
+ 	}
+ 
+-	/*
+-	 * Drop the streaming-session runtime PM reference if it was never
+-	 * released by a teardown (failed start_streaming). Idempotent with
+-	 * the release in venus_helper_vb2_stop_streaming().
+-	 */
++	/* Keep the queues alive while teardown can still notify this session. */
++	v4l2_m2m_streamoff(filp, inst->m2m_ctx,
++			   V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++	v4l2_m2m_streamoff(filp, inst->m2m_ctx,
++			   V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++
++	mutex_lock(&inst->lock);
++	venus_helper_session_deinit(inst);
++	venus_helper_intbufs_free(inst);
++	venus_helper_free_dpb_bufs(inst);
++	mutex_unlock(&inst->lock);
++
+ 	if (inst->pm_session_ref)
+ 		venus_pm_put_session(inst);
+ 
+-	/*
+-	 * Make sure we don't have IRQ/IRQ-thread currently running
+-	 * or pending execution, which would race with the inst destruction.
+-	 */
++	hfi_session_destroy(inst);
++	/* Drain callbacks after removal prevents any new instance lookup. */
+ 	synchronize_irq(inst->core->irq);
+ 
+ 	v4l2_m2m_ctx_release(inst->m2m_ctx);
+ 	v4l2_m2m_release(inst->m2m_dev);
+-	hfi_session_destroy(inst);
+ 	v4l2_fh_del(&inst->fh, filp);
+ 	v4l2_fh_exit(&inst->fh);
+ 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 49ca1f86a..8a3e7260d 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -454,6 +454,11 @@ enum venus_inst_modes {
+  * @state:	current state of the instance
+  * @done:	a completion for sync HFI operation
+  * @error:	an error returned during last HFI sync operation
++ * @flush_done:	completion for the outstanding FLUSH, including async DRC
++ * @flush_type:	requested flush type, zero when no reply is outstanding
++ * @flush_error:	firmware status of the matching FLUSH reply
++ * @release_done:	completion for RELEASE_BUFFERS
++ * @release_error:	firmware status of RELEASE_BUFFERS
+  * @session_error:	a flag rised by HFI interface in case of session error
+  * @ops:		HFI operations
+  * @session_type:	the type of the session (decoder or encoder)
+@@ -526,7 +531,14 @@ struct venus_inst {
+ 	unsigned int state;
+ 	struct completion done;
+ 	unsigned int error;
++	struct completion flush_done;
++	u32 flush_type;
++	u32 flush_error;
++	struct completion release_done;
++	u32 release_error;
+ 	bool session_error;
++	/* Set only when no session exists or END/ABORT was acknowledged. */
++	bool session_ended;
+ 	/* Sessions affected by a core reset cannot be reused. */
+ 	bool session_unresponsive;
+ 	/* Completed only after firmware shutdown has stopped DMA. */
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+index 961ea269c..db22266ea 100644
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
+  * Copyright (C) 2017 Linaro Ltd.
+  */
++#include <linux/hash.h>
+ #include <linux/idr.h>
+ #include <linux/list.h>
+ #include <linux/mutex.h>
+@@ -93,12 +94,16 @@ EXPORT_SYMBOL_GPL(venus_helper_check_codec);
+ 
+ static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
+ {
++	mutex_lock(&inst->core->lock);
++
+ 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
+ 
+ 	list_del_init(&buf->list);
+ 	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+ 		       buf->attrs);
+ 	kfree(buf);
++
++	mutex_unlock(&inst->core->lock);
+ }
+ 
+ int venus_helper_queue_dpb_bufs(struct venus_inst *inst)
+@@ -120,7 +125,7 @@ int venus_helper_queue_dpb_bufs(struct venus_inst *inst)
+ 		fdata.device_addr = buf->da;
+ 		fdata.buffer_type = buf->type;
+ 
+-		if (buf->owned_by == FIRMWARE)
++		if (READ_ONCE(buf->owned_by) == FIRMWARE)
+ 			continue;
+ 
+ 		/* free buffer from previous sequence which was released later */
+@@ -131,11 +136,13 @@ int venus_helper_queue_dpb_bufs(struct venus_inst *inst)
+ 
+ 		fdata.clnt_data = buf->dpb_out_tag;
+ 
++		/* A fill-done callback can run before submission returns. */
++		WRITE_ONCE(buf->owned_by, FIRMWARE);
+ 		ret = hfi_session_process_buf(inst, &fdata);
+-		if (ret)
++		if (ret) {
++			WRITE_ONCE(buf->owned_by, DRIVER);
+ 			goto fail;
+-
+-		buf->owned_by = FIRMWARE;
++		}
+ 	}
+ 
+ fail:
+@@ -148,7 +155,9 @@ int venus_helper_free_dpb_bufs(struct venus_inst *inst)
+ 	struct intbuf *buf, *n;
+ 
+ 	list_for_each_entry_safe(buf, n, &inst->dpbbufs, list) {
+-		if (buf->owned_by == FIRMWARE)
++		if (READ_ONCE(buf->owned_by) == FIRMWARE &&
++		    !READ_ONCE(inst->session_ended) &&
++		    !completion_done(&inst->fw_stopped))
+ 			continue;
+ 		free_dpb_buf(inst, buf);
+ 	}
+@@ -160,6 +169,76 @@ int venus_helper_free_dpb_bufs(struct venus_inst *inst)
+ }
+ EXPORT_SYMBOL_GPL(venus_helper_free_dpb_bufs);
+ 
++/* Decoder STREAMOFF only flushes. Both close and REQBUFS(0) need STOP. */
++static void vdec_stop_session(struct venus_inst *inst)
++{
++	const char *stage = "stop";
++	int ret;
++
++	if (inst->state == INST_START) {
++		ret = hfi_session_stop(inst);
++		if (ret)
++			goto failed;
++	}
++
++	if (inst->state == INST_STOP) {
++		stage = "release resources";
++		ret = hfi_session_unload_res(inst);
++		if (ret)
++			goto failed;
++	}
++
++	stage = "unregister buffers";
++	ret = venus_helper_unregister_bufs(inst);
++	if (ret)
++		goto failed;
++
++	stage = "release internal buffers";
++	ret = venus_helper_intbufs_free(inst);
++	if (!ret)
++		return;
++
++failed:
++	dev_warn_ratelimited(inst->core->dev,
++			     "session id:%x: decoder %s failed (%d)\n",
++			     hash32_ptr(inst), stage, ret);
++}
++
++void venus_helper_session_deinit(struct venus_inst *inst)
++{
++	int ret;
++
++	if (READ_ONCE(inst->session_ended))
++		return;
++
++	if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
++	    !READ_ONCE(inst->session_unresponsive))
++		vdec_stop_session(inst);
++
++	ret = hfi_session_deinit(inst);
++	if (READ_ONCE(inst->session_ended))
++		return;
++
++	if (!READ_ONCE(inst->session_unresponsive)) {
++		dev_warn_ratelimited(inst->core->dev,
++				     "session id:%x: end unacknowledged (%d), aborting\n",
++				     hash32_ptr(inst), ret);
++		ret = hfi_session_abort(inst);
++		if (READ_ONCE(inst->session_ended))
++			return;
++
++		if (!ret)
++			ret = -EIO;
++
++		dev_warn_ratelimited(inst->core->dev,
++				     "session id:%x: abort failed (%d), waiting for firmware shutdown\n",
++				     hash32_ptr(inst), ret);
++	}
++
++	venus_inst_recover(inst);
++}
++EXPORT_SYMBOL_GPL(venus_helper_session_deinit);
++
+ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
+ {
+ 	struct venus_core *core = inst->core;
+@@ -219,7 +298,9 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
+ 
+ 		buf->dpb_out_tag = id;
+ 
++		mutex_lock(&core->lock);
+ 		list_add_tail(&buf->list, &inst->dpbbufs);
++		mutex_unlock(&core->lock);
+ 	}
+ 
+ 	return 0;
+@@ -297,7 +378,8 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
+ 	int ret = 0;
+ 
+ 	list_for_each_entry_safe(buf, n, &inst->internalbufs, list) {
+-		if (!READ_ONCE(inst->session_unresponsive)) {
++		if (!READ_ONCE(inst->session_ended) &&
++		    !READ_ONCE(inst->session_unresponsive)) {
+ 			bd.buffer_size = buf->size;
+ 			bd.buffer_type = buf->type;
+ 			bd.num_buffers = 1;
+@@ -387,6 +469,10 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
+ 	struct intbuf *buf, *n;
+ 	int ret;
+ 
++	if (READ_ONCE(inst->session_unresponsive) ||
++	    READ_ONCE(inst->session_ended))
++		return -EIO;
++
+ 	list_for_each_entry_safe(buf, n, &inst->internalbufs, list) {
+ 		if (buf->type == HFI_BUFFER_INTERNAL_PERSIST ||
+ 		    buf->type == HFI_BUFFER_INTERNAL_PERSIST_1)
+@@ -400,6 +486,16 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
+ 		bd.response_required = true;
+ 
+ 		ret = hfi_session_unset_buffers(inst, &bd);
++		if (ret || READ_ONCE(inst->session_unresponsive)) {
++			if (!ret)
++				ret = -EIO;
++
++			dev_warn_ratelimited(inst->core->dev,
++					     "session id:%x: scratch release failed (%d), waiting for firmware shutdown\n",
++					     hash32_ptr(inst), ret);
++			venus_inst_recover(inst);
++			return ret;
++		}
+ 
+ 		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+ 			       buf->attrs);
+@@ -1439,11 +1535,15 @@ void venus_helper_change_dpb_owner(struct venus_inst *inst,
+ 	    buf_type != inst->dpb_buftype)
+ 		return;
+ 
++	mutex_lock(&inst->core->lock);
++
+ 	list_for_each_entry(dpb_buf, &inst->dpbbufs, list)
+ 		if (dpb_buf->dpb_out_tag == tag) {
+-			dpb_buf->owned_by = DRIVER;
++			WRITE_ONCE(dpb_buf->owned_by, DRIVER);
+ 			break;
+ 		}
++
++	mutex_unlock(&inst->core->lock);
+ }
+ EXPORT_SYMBOL_GPL(venus_helper_change_dpb_owner);
+ 
+@@ -1565,6 +1665,8 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
+ 			ret = venus_helper_intbufs_free(inst);
+ 		if (!ret)
+ 			ret = hfi_session_deinit(inst);
++		if (!ret && !READ_ONCE(inst->session_ended))
++			ret = -EIO;
+ 
+ 		if (ret || inst->session_error ||
+ 		    READ_ONCE(inst->session_unresponsive)) {
+diff --git a/drivers/media/platform/qcom/venus/helpers.h b/drivers/media/platform/qcom/venus/helpers.h
+index 358e4f39c..4cb94ae60 100644
+--- a/drivers/media/platform/qcom/venus/helpers.h
++++ b/drivers/media/platform/qcom/venus/helpers.h
+@@ -58,6 +58,7 @@ int venus_helper_get_out_fmts(struct venus_inst *inst, u32 fmt, u32 *out_fmt,
+ bool venus_helper_check_format(struct venus_inst *inst, u32 v4l2_pixfmt);
+ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst);
+ int venus_helper_free_dpb_bufs(struct venus_inst *inst);
++void venus_helper_session_deinit(struct venus_inst *inst);
+ int venus_helper_intbufs_alloc(struct venus_inst *inst);
+ int venus_helper_intbufs_free(struct venus_inst *inst);
+ int venus_helper_intbufs_realloc(struct venus_inst *inst);
+diff --git a/drivers/media/platform/qcom/venus/hfi.c b/drivers/media/platform/qcom/venus/hfi.c
+index 2b99a3d26..784734132 100644
+--- a/drivers/media/platform/qcom/venus/hfi.c
++++ b/drivers/media/platform/qcom/venus/hfi.c
+@@ -162,7 +162,10 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
+ 		return -EINVAL;
+ 
+ 	inst->state = INST_UNINIT;
++	inst->session_ended = true;
+ 	init_completion(&inst->done);
++	init_completion(&inst->flush_done);
++	init_completion(&inst->release_done);
+ 	init_completion(&inst->fw_stopped);
+ 	inst->ops = ops;
+ 
+@@ -212,12 +215,19 @@ int hfi_session_init(struct venus_inst *inst, u32 pixfmt)
+ 	if (inst->state != INST_UNINIT)
+ 		return -EALREADY;
+ 
++	if (!READ_ONCE(inst->session_ended))
++		return -EIO;
++
+ 	inst->hfi_codec = to_codec_type(pixfmt);
++	WRITE_ONCE(inst->flush_type, 0);
+ 	reinit_completion(&inst->done);
+ 
++	WRITE_ONCE(inst->session_ended, false);
+ 	ret = ops->session_init(inst, inst->session_type, inst->hfi_codec);
+-	if (ret)
++	if (ret) {
++		WRITE_ONCE(inst->session_ended, true);
+ 		return ret;
++	}
+ 
+ 	ret = wait_session_msg(inst);
+ 	if (ret)
+@@ -365,6 +375,8 @@ int hfi_session_abort(struct venus_inst *inst)
+ 	if (ret)
+ 		return ret;
+ 
++	inst->state = INST_UNINIT;
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(hfi_session_abort);
+@@ -424,28 +436,47 @@ int hfi_session_unload_res(struct venus_inst *inst)
+ }
+ EXPORT_SYMBOL_GPL(hfi_session_unload_res);
+ 
++static int wait_flush_done(struct venus_inst *inst)
++{
++	if (!wait_for_completion_timeout(&inst->flush_done, TIMEOUT))
++		return -ETIMEDOUT;
++
++	WRITE_ONCE(inst->flush_type, 0);
++	return inst->flush_error == HFI_ERR_NONE ? 0 : -EIO;
++}
++
+ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
++	/*
++	 * DRC issues FLUSH_OUTPUT from the IRQ thread. Consume its reply
++	 * before submitting another flush, even one of the same type.
++	 */
++	if (READ_ONCE(inst->flush_type) && !READ_ONCE(inst->session_unresponsive)) {
++		if (!block)
++			return -EBUSY;
++
++		ret = wait_flush_done(inst);
++		if (ret)
++			return ret;
++	}
++
+ 	if (READ_ONCE(inst->session_unresponsive) ||
+ 	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+-	reinit_completion(&inst->done);
++	reinit_completion(&inst->flush_done);
++	WRITE_ONCE(inst->flush_type, type);
+ 
+ 	ret = ops->session_flush(inst, type);
+-	if (ret)
++	if (ret) {
++		WRITE_ONCE(inst->flush_type, 0);
+ 		return ret;
+-
+-	if (block) {
+-		ret = wait_session_msg(inst);
+-		if (ret)
+-			return ret;
+ 	}
+ 
+-	return 0;
++	return block ? wait_flush_done(inst) : 0;
+ }
+ EXPORT_SYMBOL_GPL(hfi_session_flush);
+ 
+@@ -470,7 +501,7 @@ int hfi_session_unset_buffers(struct venus_inst *inst,
+ 	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+-	reinit_completion(&inst->done);
++	reinit_completion(&inst->release_done);
+ 
+ 	ret = ops->session_unset_buffers(inst, bd);
+ 	if (ret)
+@@ -479,11 +510,10 @@ int hfi_session_unset_buffers(struct venus_inst *inst,
+ 	if (!bd->response_required)
+ 		return 0;
+ 
+-	ret = wait_session_msg(inst);
+-	if (ret)
+-		return ret;
++	if (!wait_for_completion_timeout(&inst->release_done, TIMEOUT))
++		return -ETIMEDOUT;
+ 
+-	return 0;
++	return inst->release_error == HFI_ERR_NONE ? 0 : -EIO;
+ }
+ 
+ int hfi_session_get_property(struct venus_inst *inst, u32 ptype,
+@@ -534,7 +564,8 @@ int hfi_session_process_buf(struct venus_inst *inst, struct hfi_frame_data *fd)
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+-	if (READ_ONCE(inst->session_unresponsive) ||
++	if (READ_ONCE(inst->session_ended) ||
++	    READ_ONCE(inst->session_unresponsive) ||
+ 	    test_bit(0, &inst->core->sys_error))
+ 		return -EIO;
+ 
+diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+index 3135c1024..ae00944a2 100644
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
+@@ -183,7 +183,7 @@ static void event_sys_error(struct venus_core *core, u32 event,
+ 			    struct hfi_msg_event_notify_pkt *pkt)
+ {
+ 	if (pkt)
+-		dev_dbg(core->dev, VDBGH
++		dev_err(core->dev,
+ 			"sys error (session id:%x, data1:%x, data2:%x)\n",
+ 			pkt->shdr.session_id, pkt->event_data1,
+ 			pkt->event_data2);
+@@ -528,9 +528,13 @@ static void hfi_session_flush_done(struct venus_core *core,
+ 				   struct venus_inst *inst, void *packet)
+ {
+ 	struct hfi_msg_session_flush_done_pkt *pkt = packet;
++	u32 type = READ_ONCE(inst->flush_type);
+ 
+-	inst->error = pkt->error_type;
+-	complete(&inst->done);
++	if (!type || pkt->flush_type != type)
++		return;
++
++	inst->flush_error = pkt->error_type;
++	complete(&inst->flush_done);
+ 	if (inst->ops->flush_done)
+ 		inst->ops->flush_done(inst);
+ }
+@@ -658,8 +662,8 @@ static void hfi_session_rel_buf_done(struct venus_core *core,
+ {
+ 	struct hfi_msg_session_release_buffers_done_pkt *pkt = packet;
+ 
+-	inst->error = pkt->error_type;
+-	complete(&inst->done);
++	inst->release_error = pkt->error_type;
++	complete(&inst->release_done);
+ }
+ 
+ static void hfi_session_end_done(struct venus_core *core,
+@@ -668,6 +672,9 @@ static void hfi_session_end_done(struct venus_core *core,
+ 	struct hfi_msg_session_end_done_pkt *pkt = packet;
+ 
+ 	inst->error = pkt->error_type;
++	if (pkt->error_type == HFI_ERR_NONE)
++		WRITE_ONCE(inst->session_ended, true);
++
+ 	complete(&inst->done);
+ }
+ 
+@@ -677,6 +684,9 @@ static void hfi_session_abort_done(struct venus_core *core,
+ 	struct hfi_msg_sys_session_abort_done_pkt *pkt = packet;
+ 
+ 	inst->error = pkt->error_type;
++	if (pkt->error_type == HFI_ERR_NONE)
++		WRITE_ONCE(inst->session_ended, true);
++
+ 	complete(&inst->done);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 0f5f2fb05..b16b39006 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
+  * Copyright (C) 2017 Linaro Ltd.
+  */
++#include <linux/hash.h>
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/module.h>
+@@ -606,23 +607,10 @@ static bool vdec_eos_done(struct venus_inst *inst, unsigned int buf_type,
+ 	return true;
+ }
+ 
+-static void vdec_eos_end_done(struct venus_inst *inst, bool end_pending, int ret)
+-{
+-	/* A skipped end during core recovery is not an ownership acknowledgment. */
+-	if (end_pending && !ret && !test_bit(0, &inst->core->sys_error))
+-		vdec_free_eos_buffer(inst);
+-}
+-
+ static void vdec_eos_close(struct venus_inst *inst)
+ {
+-	/*
+-	 * No EBD or successful session end: do not unmap DMA still owned by
+-	 * firmware. This experimental path retains one allocation on failure;
+-	 * production reclamation needs a proven core DMA-quiescence barrier.
+-	 */
+-	if (READ_ONCE(inst->eos_buf))
+-		dev_warn_ratelimited(inst->core->dev,
+-				     "unacknowledged decoder EOS, retaining DMA buffer\n");
++	/* venus_close_common() has ended the session or waited for shutdown. */
++	vdec_free_eos_buffer(inst);
+ }
+ 
+ static int
+@@ -1325,9 +1313,15 @@ static int vdec_stop_capture(struct venus_inst *inst)
+ {
+ 	int ret = 0;
+ 
++	if (READ_ONCE(inst->session_unresponsive))
++		return -EIO;
++
+ 	switch (inst->codec_state) {
+ 	case VENUS_DEC_STATE_DECODING:
+ 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
++		if (ret)
++			return ret;
++
+ 		fallthrough;
+ 	case VENUS_DEC_STATE_DRAIN:
+ 		inst->codec_state = VENUS_DEC_STATE_STOPPED;
+@@ -1338,6 +1332,9 @@ static int vdec_stop_capture(struct venus_inst *inst)
+ 		break;
+ 	case VENUS_DEC_STATE_DRC:
+ 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
++		if (ret)
++			return ret;
++
+ 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
+ 		venus_helper_free_dpb_bufs(inst);
+ 		break;
+@@ -1385,9 +1382,12 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	else
+ 		ret = vdec_stop_output(inst);
+ 
+-	if ((ret && ret != -EINVAL) ||
+-	    READ_ONCE(inst->session_unresponsive))
++	if (ret || READ_ONCE(inst->session_unresponsive)) {
++		dev_warn_ratelimited(inst->core->dev,
++				     "session id:%x: decoder flush failed (%d, queue %u), waiting for firmware shutdown\n",
++				     hash32_ptr(inst), ret, q->type);
+ 		venus_inst_recover(inst);
++	}
+ 
+ 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+ 
+@@ -1407,35 +1407,14 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 
+ static void vdec_session_release(struct venus_inst *inst)
+ {
+-	struct venus_core *core = inst->core;
+-	bool end_pending;
+-	int ret, abort = 0;
+-
+ 	vdec_pm_get(inst);
+ 
+ 	mutex_lock(&inst->lock);
+ 	inst->codec_state = VENUS_DEC_STATE_DEINIT;
+ 
+-	ret = hfi_session_stop(inst);
+-	abort = (ret && ret != -EINVAL) ? 1 : 0;
+-	ret = hfi_session_unload_res(inst);
+-	abort = (ret && ret != -EINVAL) ? 1 : 0;
+-	ret = venus_helper_unregister_bufs(inst);
+-	abort = (ret && ret != -EINVAL) ? 1 : 0;
+-	ret = venus_helper_intbufs_free(inst);
+-	abort = (ret && ret != -EINVAL) ? 1 : 0;
+-	end_pending = inst->state >= INST_INIT &&
+-		      !test_bit(0, &core->sys_error);
+-	ret = hfi_session_deinit(inst);
+-	vdec_eos_end_done(inst, end_pending, ret);
+-	abort = (ret && ret != -EINVAL) ? 1 : 0;
+-
+-	if (inst->session_error || test_bit(0, &core->sys_error))
+-		abort = 1;
+-
+-	if (abort)
+-		hfi_session_abort(inst);
+-
++	venus_helper_session_deinit(inst);
++	venus_helper_intbufs_free(inst);
++	vdec_free_eos_buffer(inst);
+ 	venus_helper_free_dpb_bufs(inst);
+ 	venus_pm_load_scale(inst);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+@@ -1683,7 +1662,11 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
+ 	case EVT_SESSION_ERROR:
+ 		inst->session_error = true;
+ 		venus_helper_vb2_queue_error(inst);
+-		dev_err(dev, "dec: event session error %x\n", inst->error);
++		if (READ_ONCE(inst->session_unresponsive))
++			dev_err(dev, "dec: session id:%x invalidated by core recovery\n",
++				hash32_ptr(inst));
++		else
++			dev_err(dev, "dec: event session error %x\n", inst->error);
+ 		break;
+ 	case EVT_SYS_EVENT_CHANGE:
+ 		switch (data->event_type) {
+@@ -1863,7 +1846,8 @@ static int vdec_close(struct file *file)
+ 	struct venus_inst *inst = to_inst(file);
+ 
+ 	vdec_pm_get(inst);
+-	cancel_work_sync(&inst->delayed_process_work);
++	/* Release-reference IRQs can still arrive during STREAMOFF. */
++	disable_work_sync(&inst->delayed_process_work);
+ 	venus_close_common(inst, file);
+ 	vdec_eos_close(inst);
+ 	ida_destroy(&inst->dpb_ids);
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+index 0d54923ff..fb303286e 100644
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
+  * Copyright (C) 2017 Linaro Ltd.
+  */
++#include <linux/hash.h>
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/module.h>
+@@ -1241,15 +1242,12 @@ static int venc_buf_init(struct vb2_buffer *vb)
+ 
+ static void venc_release_session(struct venus_inst *inst)
+ {
+-	int ret;
+-
+ 	venc_pm_get(inst);
+ 
+ 	mutex_lock(&inst->lock);
+ 
+-	ret = hfi_session_deinit(inst);
+-	if (ret || inst->session_error)
+-		hfi_session_abort(inst);
++	venus_helper_session_deinit(inst);
++	venus_helper_intbufs_free(inst);
+ 
+ 	mutex_unlock(&inst->lock);
+ 
+@@ -1465,7 +1463,11 @@ static void venc_event_notify(struct venus_inst *inst, u32 event,
+ 	if (event == EVT_SESSION_ERROR) {
+ 		inst->session_error = true;
+ 		venus_helper_vb2_queue_error(inst);
+-		dev_err(dev, "enc: event session error %x\n", inst->error);
++		if (READ_ONCE(inst->session_unresponsive))
++			dev_err(dev, "enc: session id:%x invalidated by core recovery\n",
++				hash32_ptr(inst));
++		else
++			dev_err(dev, "enc: event session error %x\n", inst->error);
+ 	}
+ }
+ 
+-- 
+2.47.3
+

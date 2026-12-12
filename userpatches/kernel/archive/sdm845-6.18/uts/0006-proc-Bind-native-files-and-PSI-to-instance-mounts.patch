@@ -1,4 +1,4 @@
-From 2df10eb884e7078e9c3122ca1cb5366d2e9735c5 Mon Sep 17 00:00:00 2001
+From 0461738bdc14e2b9f05120ac6048e12690d78d67 Mon Sep 17 00:00:00 2001
 From: 5656565566 <contact@home56.top>
 Date: Sun, 1 Nov 2026 23:34:20 +0800
 Subject: [PATCH] proc: Bind native files and PSI to instance mounts
@@ -68,7 +68,7 @@ index 803d58d31..516024c96 100644
  		seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
  			   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
 diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
-index 4c328b7c7..cb0fef143 100644
+index b3cde5f60..0fa0f6170 100644
 --- a/arch/arm64/kernel/process.c
 +++ b/arch/arm64/kernel/process.c
 @@ -32,6 +32,7 @@
@@ -79,7 +79,7 @@ index 4c328b7c7..cb0fef143 100644
  #include <linux/uaccess.h>
  #include <linux/random.h>
  #include <linux/hw_breakpoint.h>
-@@ -815,7 +816,9 @@ unsigned long __get_wchan(struct task_struct *p)
+@@ -832,7 +833,9 @@ unsigned long __get_wchan(struct task_struct *p)
  
  unsigned long arch_align_stack(unsigned long sp)
  {
@@ -127,7 +127,7 @@ index 6571d432c..8b6cafb29 100644
  		   "vendor_id\t: %s\n"
  		   "cpu family\t: %d\n"
 diff --git a/arch/x86/kernel/process.c b/arch/x86/kernel/process.c
-index 4c718f8ad..dd3c9e38c 100644
+index d5cd2177f..a681838d2 100644
 --- a/arch/x86/kernel/process.c
 +++ b/arch/x86/kernel/process.c
 @@ -21,6 +21,7 @@
@@ -138,7 +138,7 @@ index 4c718f8ad..dd3c9e38c 100644
  #include <linux/stackprotector.h>
  #include <linux/cpuidle.h>
  #include <linux/acpi.h>
-@@ -1018,7 +1019,9 @@ early_param("idle", idle_setup);
+@@ -1019,7 +1020,9 @@ early_param("idle", idle_setup);
  
  unsigned long arch_align_stack(unsigned long sp)
  {
@@ -280,7 +280,7 @@ index 7b4db9c56..c598af081 100644
  proc-y	+= consoles.o
  proc-y	+= cpuinfo.o
 diff --git a/fs/proc/generic.c b/fs/proc/generic.c
-index 12b817f4f..98b9b5b63 100644
+index b63f612d5..736083082 100644
 --- a/fs/proc/generic.c
 +++ b/fs/proc/generic.c
 @@ -130,6 +130,10 @@ static int proc_notify_change(struct mnt_idmap *idmap,
@@ -303,7 +303,7 @@ index 12b817f4f..98b9b5b63 100644
  		pde_get(de);
  		read_unlock(&proc_subdir_lock);
  		inode = proc_get_inode(dir->i_sb, de);
-@@ -312,8 +316,9 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
+@@ -313,8 +317,9 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
  		struct proc_dir_entry *next;
  		pde_get(de);
  		read_unlock(&proc_subdir_lock);
@@ -327,7 +327,7 @@ index d9b7ef122..49c61990a 100644
  	return inode;
  }
 diff --git a/fs/proc/internal.h b/fs/proc/internal.h
-index 77c347d3b..bb8d720ef 100644
+index ff47feecb..b234c8cac 100644
 --- a/fs/proc/internal.h
 +++ b/fs/proc/internal.h
 @@ -15,6 +15,25 @@
@@ -723,7 +723,7 @@ index 000000000..fbfa8c757
 +	return 1;
 +}
 diff --git a/fs/proc/proc_sysctl.c b/fs/proc/proc_sysctl.c
-index 49ab74e0b..a27ff61c9 100644
+index 5c609c0d5..2f9032600 100644
 --- a/fs/proc/proc_sysctl.c
 +++ b/fs/proc/proc_sysctl.c
 @@ -527,6 +527,8 @@ static struct dentry *proc_sys_lookup(struct inode *dir, struct dentry *dentry,
@@ -735,7 +735,7 @@ index 49ab74e0b..a27ff61c9 100644
  	ctl_dir = container_of(head, struct ctl_dir, header);
  
  	p = lookup_entry(&h, ctl_dir, name->name, name->len);
-@@ -596,8 +598,9 @@ static ssize_t proc_sys_call_handler(struct kiocb *iocb, struct iov_iter *iter,
+@@ -598,8 +600,9 @@ static ssize_t proc_sys_call_handler(struct kiocb *iocb, struct iov_iter *iter,
  	if (error)
  		goto out_free_buf;
  
@@ -747,7 +747,7 @@ index 49ab74e0b..a27ff61c9 100644
  	if (error)
  		goto out_free_buf;
  
-@@ -748,6 +751,10 @@ static int scan(struct ctl_table_header *head, const struct ctl_table *table,
+@@ -751,6 +754,10 @@ static int scan(struct ctl_table_header *head, const struct ctl_table *table,
  
  	if ((*pos)++ < ctx->pos)
  		return true;
@@ -857,7 +857,7 @@ index 1e24e085c..2a21e7b70 100644
  }
  
 diff --git a/include/linux/cgroup-defs.h b/include/linux/cgroup-defs.h
-index b760a3c47..60a200158 100644
+index 23b6bb0d3..5ecefe65b 100644
 --- a/include/linux/cgroup-defs.h
 +++ b/include/linux/cgroup-defs.h
 @@ -366,6 +366,10 @@ struct cgroup_base_stat {
@@ -872,7 +872,7 @@ index b760a3c47..60a200158 100644
  
  /*
 diff --git a/include/linux/cgroup.h b/include/linux/cgroup.h
-index 3cbce00ac..7d618919a 100644
+index 4d2624f1e..c8f5a9c3f 100644
 --- a/include/linux/cgroup.h
 +++ b/include/linux/cgroup.h
 @@ -40,6 +40,18 @@ struct kernel_clone_args;
@@ -893,8 +893,8 @@ index 3cbce00ac..7d618919a 100644
 +
  #ifdef CONFIG_CGROUPS
  
- enum css_task_iter_flags {
-@@ -716,6 +728,7 @@ static inline void cgroup_path_from_kernfs_id(u64 id, char *buf, size_t buflen)
+ /*
+@@ -777,6 +789,7 @@ static inline void cgroup_path_from_kernfs_id(u64 id, char *buf, size_t buflen)
  void __css_rstat_updated(struct cgroup_subsys_state *css, int cpu);
  void css_rstat_updated(struct cgroup_subsys_state *css, int cpu);
  void cgroup_resource_cputime(struct cgroup *cgrp, struct task_cputime *time);
@@ -903,7 +903,7 @@ index 3cbce00ac..7d618919a 100644
  
  /*
 diff --git a/include/linux/perf_event.h b/include/linux/perf_event.h
-index fd1d91017..e004a6c3e 100644
+index 1dd7a2fce..3991485b5 100644
 --- a/include/linux/perf_event.h
 +++ b/include/linux/perf_event.h
 @@ -53,6 +53,7 @@
@@ -914,7 +914,7 @@ index fd1d91017..e004a6c3e 100644
  
  #include <asm/local.h>
  
-@@ -1759,6 +1760,12 @@ static inline int perf_callchain_store(struct perf_callchain_entry_ctx *ctx, u64
+@@ -1784,6 +1785,12 @@ static inline int perf_callchain_store(struct perf_callchain_entry_ctx *ctx, u64
  extern int sysctl_perf_event_paranoid;
  extern int sysctl_perf_event_sample_rate;
  
@@ -927,7 +927,7 @@ index fd1d91017..e004a6c3e 100644
  extern void perf_sample_event_took(u64 sample_len_ns);
  
  /* Access to perf_event_open(2) syscall. */
-@@ -1771,14 +1778,14 @@ extern void perf_sample_event_took(u64 sample_len_ns);
+@@ -1796,14 +1803,14 @@ extern void perf_sample_event_took(u64 sample_len_ns);
  
  static inline int perf_is_paranoid(void)
  {
@@ -944,7 +944,7 @@ index fd1d91017..e004a6c3e 100644
  		return -EACCES;
  
  	return security_perf_event_open(PERF_SECURITY_CPU);
-@@ -1786,7 +1793,7 @@ static inline int perf_allow_cpu(void)
+@@ -1811,7 +1818,7 @@ static inline int perf_allow_cpu(void)
  
  static inline int perf_allow_tracepoint(void)
  {
@@ -969,10 +969,10 @@ index f139377f4..57b9dcd0e 100644
  	struct dentry *proc_self;        /* For /proc/self */
  	struct dentry *proc_thread_self; /* For /proc/thread-self */
 diff --git a/kernel/cgroup/rstat.c b/kernel/cgroup/rstat.c
-index 7002a0fb1..274d5f5d4 100644
+index e842db8df..0ca819d60 100644
 --- a/kernel/cgroup/rstat.c
 +++ b/kernel/cgroup/rstat.c
-@@ -555,6 +555,10 @@ static void cgroup_base_stat_add(struct cgroup_base_stat *dst_bstat,
+@@ -556,6 +556,10 @@ static void cgroup_base_stat_add(struct cgroup_base_stat *dst_bstat,
  	dst_bstat->forceidle_sum += src_bstat->forceidle_sum;
  #endif
  	dst_bstat->ntime += src_bstat->ntime;
@@ -983,7 +983,7 @@ index 7002a0fb1..274d5f5d4 100644
  }
  
  static void cgroup_base_stat_sub(struct cgroup_base_stat *dst_bstat,
-@@ -567,6 +571,10 @@ static void cgroup_base_stat_sub(struct cgroup_base_stat *dst_bstat,
+@@ -568,6 +572,10 @@ static void cgroup_base_stat_sub(struct cgroup_base_stat *dst_bstat,
  	dst_bstat->forceidle_sum -= src_bstat->forceidle_sum;
  #endif
  	dst_bstat->ntime -= src_bstat->ntime;
@@ -994,7 +994,7 @@ index 7002a0fb1..274d5f5d4 100644
  }
  
  static void cgroup_base_stat_flush(struct cgroup *cgrp, int cpu)
-@@ -719,6 +727,53 @@ static void cgroup_force_idle_show(struct seq_file *seq, struct cgroup_base_stat
+@@ -720,6 +728,53 @@ static void cgroup_force_idle_show(struct seq_file *seq, struct cgroup_base_stat
  #endif
  }
  
@@ -1049,10 +1049,10 @@ index 7002a0fb1..274d5f5d4 100644
  {
  	css_rstat_flush(&cgrp->self);
 diff --git a/kernel/events/core.c b/kernel/events/core.c
-index ad52e4bda..25c44afc5 100644
+index ff9752ff8..345256266 100644
 --- a/kernel/events/core.c
 +++ b/kernel/events/core.c
-@@ -14386,7 +14386,7 @@ const struct perf_event_attr *perf_event_attrs(struct perf_event *event)
+@@ -14633,7 +14633,7 @@ const struct perf_event_attr *perf_event_attrs(struct perf_event *event)
  
  int perf_allow_kernel(void)
  {
@@ -1062,10 +1062,10 @@ index ad52e4bda..25c44afc5 100644
  
  	return security_perf_event_open(PERF_SECURITY_KERNEL);
 diff --git a/kernel/fork.c b/kernel/fork.c
-index 820d21a02..6aa1c8285 100644
+index daee25030..bdbd1f465 100644
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
-@@ -2429,6 +2429,7 @@ __latent_entropy struct task_struct *copy_process(
+@@ -2447,6 +2447,7 @@ __latent_entropy struct task_struct *copy_process(
  	proc_fork_connector(p);
  	sched_post_fork(p);
  	cgroup_post_fork(p, args);
@@ -1105,7 +1105,7 @@ index cf1a73cbf..25a2a2ab3 100644
  		if (kallsyms_for_perf())
  			return true;
 diff --git a/kernel/printk/printk.c b/kernel/printk/printk.c
-index cc3d57be4..6eaf7b5e2 100644
+index 124e7790f..1293afdf2 100644
 --- a/kernel/printk/printk.c
 +++ b/kernel/printk/printk.c
 @@ -39,6 +39,7 @@
@@ -1127,10 +1127,10 @@ index cc3d57be4..6eaf7b5e2 100644
  	/*
  	 * Unless restricted, we allow "read all" and "get buffer size"
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index 43f3ac16b..ab3213353 100644
+index d11274908..d27356876 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -6903,6 +6903,7 @@ static void __sched notrace __schedule(int sched_mode)
+@@ -6879,6 +6879,7 @@ static void __sched notrace __schedule(int sched_mode)
  	is_switch = prev != next;
  	if (likely(is_switch)) {
  		rq->nr_switches++;
@@ -1225,7 +1225,7 @@ index a8f12833f..2615426d6 100644
  		/* Handle as %p, hash and do _not_ leak addresses. */
  		return default_pointer(buf, end, ptr, spec);
 diff --git a/mm/util.c b/mm/util.c
-index 31a59c038..c8ffc96be 100644
+index ec9239b1e..631b471d9 100644
 --- a/mm/util.c
 +++ b/mm/util.c
 @@ -26,6 +26,7 @@
