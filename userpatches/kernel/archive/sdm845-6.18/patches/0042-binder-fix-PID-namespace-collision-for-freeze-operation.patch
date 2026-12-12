@@ -1,0 +1,118 @@
+From 6c018baee25f26c688e124c6c90b942c25bcb6f5 Mon Sep 17 00:00:00 2001
+From: JongAn Kim <jongan.kim@lge.com>
+Date: Fri, 6 Feb 2026 17:53:34 +0900
+Subject: [PATCH] binder: fix PID namespace collision for freeze operation
+
+Currently, when a freeze is attempted from a non-init PID namespace,
+there is a possibility that the wrong process in the init namespace
+may be frozen due to PID collision across namespaces.
+
+For example, if a container with PID namespace has a process with
+PID 100 (which maps to PID 5000 in init namespace), attempting to
+freeze PID 100 from the container could incorrectly match a different
+process with PID 100 in the init namespace.
+
+This patch fixes the issue by:
+1. Using find_get_task_by_vpid() to get task_struct from caller's namespace
+2. Comparing task_struct pointers directly instead of PID values
+3. This ensures we match the exact task regardless of PID namespace
+
+This change ensures correct PID handling when binder freeze occurs in
+non-init PID namespace.
+
+[Backported to Linux 6.18.67: context offsets only; code unchanged.]
+
+Suggested-by: Alice Ryhl <aliceryhl@google.com>
+Link: https://lore.kernel.org/lkml/aXs5Y3xAFKyZr6nd@google.com/
+Link: https://lore.kernel.org/all/20260206085336.32819-2-jongan.kim@lge.com/
+Signed-off-by: JongAn Kim <jongan.kim@lge.com>
+---
+ drivers/android/binder.c | 22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index ca8e5ddf9..005e16d7d 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -5744,13 +5744,18 @@ static int binder_ioctl_get_freezer_info(
+ 	struct binder_proc *target_proc;
+ 	bool found = false;
+ 	__u32 txns_pending;
++	struct task_struct *task;
+ 
+ 	info->sync_recv = 0;
+ 	info->async_recv = 0;
+ 
++	task = find_get_task_by_vpid(info->pid);
++	if (!task)
++		return -ESRCH;
++
+ 	mutex_lock(&binder_procs_lock);
+ 	hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-		if (target_proc->pid == info->pid) {
++		if (target_proc->tsk == task) {
+ 			found = true;
+ 			binder_inner_proc_lock(target_proc);
+ 			txns_pending = binder_txns_pending_ilocked(target_proc);
+@@ -5761,6 +5766,7 @@ static int binder_ioctl_get_freezer_info(
+ 		}
+ 	}
+ 	mutex_unlock(&binder_procs_lock);
++	put_task_struct(task);
+ 
+ 	if (!found)
+ 		return -EINVAL;
+@@ -5896,6 +5902,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		struct binder_freeze_info info;
+ 		struct binder_proc **target_procs = NULL, *target_proc;
+ 		int target_procs_count = 0, i = 0;
++		struct task_struct *task;
+ 
+ 		ret = 0;
+ 
+@@ -5904,14 +5911,21 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 			goto err;
+ 		}
+ 
++		task = find_get_task_by_vpid(info.pid);
++		if (!task) {
++			ret = -ESRCH;
++			goto err;
++		}
++
+ 		mutex_lock(&binder_procs_lock);
+ 		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-			if (target_proc->pid == info.pid)
++			if (target_proc->tsk == task)
+ 				target_procs_count++;
+ 		}
+ 
+ 		if (target_procs_count == 0) {
+ 			mutex_unlock(&binder_procs_lock);
++			put_task_struct(task);
+ 			ret = -EINVAL;
+ 			goto err;
+ 		}
+@@ -5922,12 +5936,13 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 
+ 		if (!target_procs) {
+ 			mutex_unlock(&binder_procs_lock);
++			put_task_struct(task);
+ 			ret = -ENOMEM;
+ 			goto err;
+ 		}
+ 
+ 		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-			if (target_proc->pid != info.pid)
++			if (target_proc->tsk != task)
+ 				continue;
+ 
+ 			binder_inner_proc_lock(target_proc);
+@@ -5937,6 +5952,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 			target_procs[i++] = target_proc;
+ 		}
+ 		mutex_unlock(&binder_procs_lock);
++		put_task_struct(task);
+ 
+ 		for (i = 0; i < target_procs_count; i++) {
+ 			if (ret >= 0)
